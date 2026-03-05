@@ -21,6 +21,7 @@ const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
+  connectTimeout: 2000, // Fail fast if MySQL is not reachable
 });
 
 let useSQLite = false;
@@ -28,30 +29,57 @@ let sqliteDb: any;
 
 // Database Wrapper to handle both MySQL and SQLite
 const db = {
-  execute: async (sql: string, params: any[] = []) => {
-    if (useSQLite) {
-      let sqliteSql = sql
-        .replace(/INSERT IGNORE/g, "INSERT OR IGNORE")
-        .replace(/NOW\(\)/g, "datetime('now', 'localtime')")
-        .replace(/`usage`/g, "usage_type")
-        .replace(/`key`/g, "setting_key");
-      
-      // Handle ON DUPLICATE KEY UPDATE for settings
-      if (sqliteSql.includes("ON DUPLICATE KEY UPDATE")) {
-        sqliteSql = "INSERT OR REPLACE INTO settings (setting_key, value) VALUES (?, ?)";
-        params = [params[0], params[1]]; // Only take the first two params
-      }
-
-      const stmt = sqliteDb.prepare(sqliteSql);
-      if (sqliteSql.trim().toUpperCase().startsWith("SELECT")) {
-        const rows = stmt.all(...params);
-        return [rows, null];
-      } else {
-        const result = stmt.run(...params);
-        return [{ insertId: result.lastInsertRowid, affectedRows: result.changes }, null];
+  execute: async (sql: string, params: any[] = []): Promise<[any, any]> => {
+    if (!useSQLite) {
+      try {
+        return await pool.execute(sql, params) as [any, any];
+      } catch (err) {
+        const error = err as any;
+        if (error.code === 'ECONNREFUSED' || error.code === 'ETIMEDOUT' || error.code === 'PROTOCOL_CONNECTION_LOST') {
+          console.warn(`MySQL error (${error.code}), falling back to SQLite`);
+          useSQLite = true;
+          if (!sqliteDb) {
+            sqliteDb = new Database("pltd.db");
+            // Re-run table creation if we just switched
+            sqliteDb.exec(`
+              CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password_hash TEXT, role TEXT, name TEXT, avatar_url TEXT);
+              CREATE TABLE IF NOT EXISTS settings (setting_key TEXT PRIMARY KEY, value TEXT);
+              CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, name TEXT, address TEXT, collector_name TEXT);
+              CREATE TABLE IF NOT EXISTS tariffs (id TEXT PRIMARY KEY, name TEXT, price INTEGER, usage_type TEXT, mcb TEXT);
+              CREATE TABLE IF NOT EXISTS customers (id TEXT PRIMARY KEY, user_id INTEGER, nik TEXT, address TEXT, route_id TEXT, tariff_id TEXT);
+              CREATE TABLE IF NOT EXISTS collectors (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, phone TEXT);
+              CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT, month INTEGER, year INTEGER, route_id TEXT, tariff_id TEXT, tariff_nominal INTEGER, amount INTEGER, amount_paid INTEGER DEFAULT 0, fine INTEGER DEFAULT 0, status TEXT, notes TEXT, paid_at DATETIME, total_ops INTEGER, general_non_op INTEGER, route_non_op INTEGER, effective_nights INTEGER, price_per_night REAL, generated_by TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+              CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, type TEXT, config TEXT, is_default INTEGER);
+              CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER, amount_paid INTEGER, fine INTEGER, notes TEXT, collector_id INTEGER, paid_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+              CREATE TABLE IF NOT EXISTS bill_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, month INTEGER, year INTEGER, total_ops INTEGER, general_non_op INTEGER, route_non_ops TEXT, generated_by TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+            `);
+          }
+          return db.execute(sql, params);
+        }
+        throw err;
       }
     }
-    return pool.execute(sql, params);
+
+    let sqliteSql = sql
+      .replace(/INSERT IGNORE/g, "INSERT OR IGNORE")
+      .replace(/NOW\(\)/g, "datetime('now', 'localtime')")
+      .replace(/`usage`/g, "usage_type")
+      .replace(/`key`/g, "setting_key");
+    
+    // Handle ON DUPLICATE KEY UPDATE for settings
+    if (sqliteSql.includes("ON DUPLICATE KEY UPDATE")) {
+      sqliteSql = "INSERT OR REPLACE INTO settings (setting_key, value) VALUES (?, ?)";
+      params = [params[0], params[1]];
+    }
+
+    const stmt = sqliteDb.prepare(sqliteSql);
+    if (sqliteSql.trim().toUpperCase().startsWith("SELECT")) {
+      const rows = stmt.all(...params);
+      return [rows, null];
+    } else {
+      const result = stmt.run(...params);
+      return [{ insertId: result.lastInsertRowid, affectedRows: result.changes }, null];
+    }
   },
   getConnection: async () => {
     if (useSQLite) {
@@ -63,7 +91,17 @@ const db = {
         release: () => {},
       };
     }
-    return pool.getConnection();
+    try {
+      return await pool.getConnection();
+    } catch (err) {
+      const error = err as any;
+      if (error.code === 'ECONNREFUSED' || error.code === 'ETIMEDOUT') {
+        useSQLite = true;
+        if (!sqliteDb) sqliteDb = new Database("pltd.db");
+        return db.getConnection();
+      }
+      throw err;
+    }
   }
 };
 
@@ -72,92 +110,16 @@ const seed = async () => {
   try {
     if (useSQLite) {
       sqliteDb.exec(`
-        CREATE TABLE IF NOT EXISTS users (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          username TEXT UNIQUE,
-          password_hash TEXT,
-          role TEXT,
-          name TEXT,
-          avatar_url TEXT
-        );
-        CREATE TABLE IF NOT EXISTS settings (
-          setting_key TEXT PRIMARY KEY,
-          value TEXT
-        );
-        CREATE TABLE IF NOT EXISTS routes (
-          id TEXT PRIMARY KEY,
-          name TEXT,
-          address TEXT,
-          collector_name TEXT
-        );
-        CREATE TABLE IF NOT EXISTS tariffs (
-          id TEXT PRIMARY KEY,
-          name TEXT,
-          price INTEGER,
-          usage_type TEXT,
-          mcb TEXT
-        );
-        CREATE TABLE IF NOT EXISTS customers (
-          id TEXT PRIMARY KEY,
-          user_id INTEGER,
-          nik TEXT,
-          address TEXT,
-          route_id TEXT,
-          tariff_id TEXT
-        );
-        CREATE TABLE IF NOT EXISTS collectors (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id INTEGER,
-          phone TEXT
-        );
-        CREATE TABLE IF NOT EXISTS bills (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          customer_id TEXT,
-          month INTEGER,
-          year INTEGER,
-          route_id TEXT,
-          tariff_id TEXT,
-          tariff_nominal INTEGER,
-          amount INTEGER,
-          amount_paid INTEGER DEFAULT 0,
-          fine INTEGER DEFAULT 0,
-          status TEXT,
-          notes TEXT,
-          paid_at DATETIME,
-          total_ops INTEGER,
-          general_non_op INTEGER,
-          route_non_op INTEGER,
-          effective_nights INTEGER,
-          price_per_night REAL,
-          generated_by TEXT,
-          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS templates (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          name TEXT,
-          type TEXT,
-          config TEXT,
-          is_default INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS payments (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          bill_id INTEGER,
-          amount_paid INTEGER,
-          fine INTEGER,
-          notes TEXT,
-          collector_id INTEGER,
-          paid_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS bill_audit (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          month INTEGER,
-          year INTEGER,
-          total_ops INTEGER,
-          general_non_op INTEGER,
-          route_non_ops TEXT,
-          generated_by TEXT,
-          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
+        CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password_hash TEXT, role TEXT, name TEXT, avatar_url TEXT);
+        CREATE TABLE IF NOT EXISTS settings (setting_key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, name TEXT, address TEXT, collector_name TEXT);
+        CREATE TABLE IF NOT EXISTS tariffs (id TEXT PRIMARY KEY, name TEXT, price INTEGER, usage_type TEXT, mcb TEXT);
+        CREATE TABLE IF NOT EXISTS customers (id TEXT PRIMARY KEY, user_id INTEGER, nik TEXT, address TEXT, route_id TEXT, tariff_id TEXT);
+        CREATE TABLE IF NOT EXISTS collectors (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, phone TEXT);
+        CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT, month INTEGER, year INTEGER, route_id TEXT, tariff_id TEXT, tariff_nominal INTEGER, amount INTEGER, amount_paid INTEGER DEFAULT 0, fine INTEGER DEFAULT 0, status TEXT, notes TEXT, paid_at DATETIME, total_ops INTEGER, general_non_op INTEGER, route_non_op INTEGER, effective_nights INTEGER, price_per_night REAL, generated_by TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, type TEXT, config TEXT, is_default INTEGER);
+        CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER, amount_paid INTEGER, fine INTEGER, notes TEXT, collector_id INTEGER, paid_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS bill_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, month INTEGER, year INTEGER, total_ops INTEGER, general_non_op INTEGER, route_non_ops TEXT, generated_by TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
       `);
     }
 
@@ -245,15 +207,13 @@ async function startServer() {
   const app = express();
   app.use(express.json());
 
-  // Try to connect to MySQL, fallback to SQLite if it fails
+  // Try to connect to database
   try {
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     connection.release();
-    console.log("Connected to MySQL");
+    console.log("Database connection established");
   } catch (err) {
-    console.warn("MySQL connection failed, falling back to SQLite:", (err as Error).message);
-    useSQLite = true;
-    sqliteDb = new Database("pltd.db");
+    console.error("Database connection failed:", (err as Error).message);
   }
 
   // Run seed with error handling
