@@ -1,6 +1,7 @@
 import express from "express";
 import { createServer as createViteServer } from "vite";
 import mysql from "mysql2/promise";
+import Database from "better-sqlite3";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
@@ -22,64 +23,199 @@ const pool = mysql.createPool({
   queueLimit: 0,
 });
 
+let useSQLite = false;
+let sqliteDb: any;
+
+// Database Wrapper to handle both MySQL and SQLite
+const db = {
+  execute: async (sql: string, params: any[] = []) => {
+    if (useSQLite) {
+      let sqliteSql = sql
+        .replace(/INSERT IGNORE/g, "INSERT OR IGNORE")
+        .replace(/NOW\(\)/g, "datetime('now', 'localtime')")
+        .replace(/`usage`/g, "usage_type")
+        .replace(/`key`/g, "setting_key");
+      
+      // Handle ON DUPLICATE KEY UPDATE for settings
+      if (sqliteSql.includes("ON DUPLICATE KEY UPDATE")) {
+        sqliteSql = "INSERT OR REPLACE INTO settings (setting_key, value) VALUES (?, ?)";
+        params = [params[0], params[1]]; // Only take the first two params
+      }
+
+      const stmt = sqliteDb.prepare(sqliteSql);
+      if (sqliteSql.trim().toUpperCase().startsWith("SELECT")) {
+        const rows = stmt.all(...params);
+        return [rows, null];
+      } else {
+        const result = stmt.run(...params);
+        return [{ insertId: result.lastInsertRowid, affectedRows: result.changes }, null];
+      }
+    }
+    return pool.execute(sql, params);
+  },
+  getConnection: async () => {
+    if (useSQLite) {
+      return {
+        beginTransaction: async () => {},
+        commit: async () => {},
+        rollback: async () => {},
+        execute: db.execute,
+        release: () => {},
+      };
+    }
+    return pool.getConnection();
+  }
+};
+
 // Seed Initial Data
 const seed = async () => {
   try {
+    if (useSQLite) {
+      sqliteDb.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT UNIQUE,
+          password_hash TEXT,
+          role TEXT,
+          name TEXT,
+          avatar_url TEXT
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+          setting_key TEXT PRIMARY KEY,
+          value TEXT
+        );
+        CREATE TABLE IF NOT EXISTS routes (
+          id TEXT PRIMARY KEY,
+          name TEXT,
+          address TEXT,
+          collector_name TEXT
+        );
+        CREATE TABLE IF NOT EXISTS tariffs (
+          id TEXT PRIMARY KEY,
+          name TEXT,
+          price INTEGER,
+          usage_type TEXT,
+          mcb TEXT
+        );
+        CREATE TABLE IF NOT EXISTS customers (
+          id TEXT PRIMARY KEY,
+          user_id INTEGER,
+          nik TEXT,
+          address TEXT,
+          route_id TEXT,
+          tariff_id TEXT
+        );
+        CREATE TABLE IF NOT EXISTS collectors (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER,
+          phone TEXT
+        );
+        CREATE TABLE IF NOT EXISTS bills (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          customer_id TEXT,
+          month INTEGER,
+          year INTEGER,
+          route_id TEXT,
+          tariff_id TEXT,
+          tariff_nominal INTEGER,
+          amount INTEGER,
+          amount_paid INTEGER DEFAULT 0,
+          fine INTEGER DEFAULT 0,
+          status TEXT,
+          notes TEXT,
+          paid_at DATETIME,
+          total_ops INTEGER,
+          general_non_op INTEGER,
+          route_non_op INTEGER,
+          effective_nights INTEGER,
+          price_per_night REAL,
+          generated_by TEXT,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS templates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT,
+          type TEXT,
+          config TEXT,
+          is_default INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS payments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          bill_id INTEGER,
+          amount_paid INTEGER,
+          fine INTEGER,
+          notes TEXT,
+          collector_id INTEGER,
+          paid_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS bill_audit (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          month INTEGER,
+          year INTEGER,
+          total_ops INTEGER,
+          general_non_op INTEGER,
+          route_non_ops TEXT,
+          generated_by TEXT,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+    }
+
     // Users
-    await pool.execute(
+    await db.execute(
       "INSERT IGNORE INTO users (username, password_hash, role, name) VALUES (?, ?, ?, ?)",
       ["admin", "123456", "admin", "EGGY STWN"]
     );
-    await pool.execute(
+    await db.execute(
       "INSERT IGNORE INTO users (username, password_hash, role, name) VALUES (?, ?, ?, ?)",
       ["yosua.col", "123456", "collector", "Yosua"]
     );
-    await pool.execute(
+    await db.execute(
       "INSERT IGNORE INTO users (username, password_hash, role, name) VALUES (?, ?, ?, ?)",
       ["siprus.pltd", "123456", "customer", "Siprus"]
     );
 
     // Settings
-    const [settings] = await pool.execute("SELECT count(*) as count FROM settings");
+    const [settings] = await db.execute("SELECT count(*) as count FROM settings");
     if ((settings as any)[0].count === 0) {
-      await pool.execute("INSERT INTO settings (`key`, value) VALUES (?, ?)", ["business_name", "PLTD IMMANUEL"]);
-      await pool.execute("INSERT INTO settings (`key`, value) VALUES (?, ?)", ["business_address", "RT.007 RW.003, Dusun Lipat Gunting, Desa Suak Burung."]);
-      await pool.execute("INSERT INTO settings (`key`, value) VALUES (?, ?)", ["business_logo", ""]);
+      await db.execute("INSERT INTO settings (`key`, value) VALUES (?, ?)", ["business_name", "PLTD IMMANUEL"]);
+      await db.execute("INSERT INTO settings (`key`, value) VALUES (?, ?)", ["business_address", "RT.007 RW.003, Dusun Lipat Gunting, Desa Suak Burung."]);
+      await db.execute("INSERT INTO settings (`key`, value) VALUES (?, ?)", ["business_logo", ""]);
     }
 
     // Routes
-    const [routes] = await pool.execute("SELECT count(*) as count FROM routes");
+    const [routes] = await db.execute("SELECT count(*) as count FROM routes");
     if ((routes as any)[0].count === 0) {
-      await pool.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-01", "Hulu", "RT.007 RW.003 Dusun Lipat Gunting", "YOSUA"]);
-      await pool.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-02", "Tengah", "Dusun Tengah", "PINGKUN"]);
-      await pool.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-03", "Hilir", "Dusun Hilir", "YOSUA"]);
-      await pool.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-04", "Lipat Gunting Tua", "Dusun Lipat Gunting Tua", "PINGKUN"]);
-      await pool.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-05", "Sembatang", "Dusun Sembatang", "YOSUA"]);
+      await db.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-01", "Hulu", "RT.007 RW.003 Dusun Lipat Gunting", "YOSUA"]);
+      await db.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-02", "Tengah", "Dusun Tengah", "PINGKUN"]);
+      await db.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-03", "Hilir", "Dusun Hilir", "YOSUA"]);
+      await db.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-04", "Lipat Gunting Tua", "Dusun Lipat Gunting Tua", "PINGKUN"]);
+      await db.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", ["JLR-05", "Sembatang", "Dusun Sembatang", "YOSUA"]);
     }
 
     // Tariffs
-    const [tariffs] = await pool.execute("SELECT count(*) as count FROM tariffs");
+    const [tariffs] = await db.execute("SELECT count(*) as count FROM tariffs");
     if ((tariffs as any)[0].count === 0) {
-      await pool.execute("INSERT INTO tariffs (id, name, price, `usage`, mcb) VALUES (?, ?, ?, ?, ?)", ["TRF-A", "Tarif Standar", 6000, "Lampu", "1 Ampere"]);
-      await pool.execute("INSERT INTO tariffs (id, name, price, `usage`, mcb) VALUES (?, ?, ?, ?, ?)", ["TRF-B", "Tarif Bisnis", 10000, "Elektronik", "2 Ampere"]);
+      await db.execute("INSERT INTO tariffs (id, name, price, `usage`, mcb) VALUES (?, ?, ?, ?, ?)", ["TRF-A", "Tarif Standar", 6000, "Lampu", "1 Ampere"]);
+      await db.execute("INSERT INTO tariffs (id, name, price, `usage`, mcb) VALUES (?, ?, ?, ?, ?)", ["TRF-B", "Tarif Bisnis", 10000, "Elektronik", "2 Ampere"]);
     }
 
     // Customers
-    const [customers] = await pool.execute("SELECT count(*) as count FROM customers");
+    const [customers] = await db.execute("SELECT count(*) as count FROM customers");
     if ((customers as any)[0].count === 0) {
-      await pool.execute("INSERT INTO customers (id, user_id, nik, address, route_id, tariff_id) VALUES (?, ?, ?, ?, ?, ?)", ["PLG-0001", 3, "6101234567890001", "Jl. Merdeka No. 1", "JLR-01", "TRF-A"]);
+      await db.execute("INSERT INTO customers (id, user_id, nik, address, route_id, tariff_id) VALUES (?, ?, ?, ?, ?, ?)", ["PLG-0001", 3, "6101234567890001", "Jl. Merdeka No. 1", "JLR-01", "TRF-A"]);
     }
 
     // Collectors
-    const [collectors] = await pool.execute("SELECT count(*) as count FROM collectors");
+    const [collectors] = await db.execute("SELECT count(*) as count FROM collectors");
     if ((collectors as any)[0].count === 0) {
-      await pool.execute("INSERT INTO collectors (user_id, phone) VALUES (?, ?)", [2, "081234567890"]);
+      await db.execute("INSERT INTO collectors (user_id, phone) VALUES (?, ?)", [2, "081234567890"]);
     }
 
     // Templates
-    const [templates] = await pool.execute("SELECT count(*) as count FROM templates");
+    const [templates] = await db.execute("SELECT count(*) as count FROM templates");
     if ((templates as any)[0].count === 0) {
-      await pool.execute("INSERT INTO templates (name, type, config, is_default) VALUES (?, ?, ?, ?)", ["Default Sheet", "sheet", JSON.stringify({
+      await db.execute("INSERT INTO templates (name, type, config, is_default) VALUES (?, ?, ?, ?)", ["Default Sheet", "sheet", JSON.stringify({
         paperSize: "A4",
         orientation: "landscape",
         columns: 2,
@@ -89,7 +225,7 @@ const seed = async () => {
         margin: 5,
         css: `.bill-card { border: 1px dashed #cbd5e1; padding: 15px; font-family: 'Inter', sans-serif; background: white; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; } .bill-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 15px; } .bill-title { font-size: 14px; font-weight: 900; font-style: italic; color: #64748b; text-transform: uppercase; } .cust-name { font-size: 18px; font-weight: 900; text-align: center; margin: 10px 0; text-transform: uppercase; } .bill-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 12px; } .label { color: #94a3b8; font-weight: 700; text-transform: uppercase; font-size: 10px; } .value { font-weight: 900; color: #1e293b; } .total-box { background: #f8fafc; padding: 10px; border-radius: 8px; margin-top: 10px; } .status-badge { font-weight: 900; text-transform: uppercase; padding: 2px 8px; border-radius: 4px; font-size: 10px; } .footer-sig { display: flex; justify-content: flex-end; margin-top: 15px; text-align: center; font-size: 11px; }`
       }), 1]);
-      await pool.execute("INSERT INTO templates (name, type, config, is_default) VALUES (?, ?, ?, ?)", ["Default Thermal", "thermal", JSON.stringify({
+      await db.execute("INSERT INTO templates (name, type, config, is_default) VALUES (?, ?, ?, ?)", ["Default Thermal", "thermal", JSON.stringify({
         width: 58,
         paddingTop: 5,
         paddingRight: 5,
@@ -109,13 +245,30 @@ async function startServer() {
   const app = express();
   app.use(express.json());
 
-  // Run seed
-  await seed();
+  // Try to connect to MySQL, fallback to SQLite if it fails
+  try {
+    const connection = await pool.getConnection();
+    connection.release();
+    console.log("Connected to MySQL");
+  } catch (err) {
+    console.warn("MySQL connection failed, falling back to SQLite:", (err as Error).message);
+    useSQLite = true;
+    sqliteDb = new Database("pltd.db");
+  }
+
+  // Run seed with error handling
+  try {
+    await seed();
+    console.log("Database seeded successfully");
+  } catch (err) {
+    console.error("Database seeding failed.");
+    console.error("Error details:", (err as Error).message);
+  }
 
   // API Routes
   app.post("/api/login", async (req, res) => {
     const { username, password } = req.body;
-    const [rows] = await pool.execute("SELECT * FROM users WHERE username = ? AND password_hash = ?", [username, password]);
+    const [rows] = await db.execute("SELECT * FROM users WHERE username = ? AND password_hash = ?", [username, password]);
     const user = (rows as any[])[0];
     if (user) {
       res.json({ success: true, user: { id: user.id, username: user.username, role: user.role, name: user.name, avatar_url: user.avatar_url } });
@@ -125,14 +278,14 @@ async function startServer() {
   });
 
   app.get("/api/settings", async (req, res) => {
-    const [rows] = await pool.execute("SELECT * FROM settings");
-    const formatted = (rows as any[]).reduce((acc, curr) => ({ ...acc, [curr.key]: curr.value }), {});
+    const [rows] = await db.execute("SELECT * FROM settings");
+    const formatted = (rows as any[]).reduce((acc, curr) => ({ ...acc, [curr.key || curr.setting_key]: curr.value }), {});
     res.json(formatted);
   });
 
   app.post("/api/settings", async (req, res) => {
     const updates = req.body;
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
       for (const [key, value] of Object.entries(updates)) {
@@ -173,12 +326,12 @@ async function startServer() {
       params.push(collector_id);
     }
 
-    const [custRows] = await pool.execute(customerQuery, params);
-    const [pendingRows] = await pool.execute(pendingQuery, params);
-    const [revRows] = await pool.execute(revenueQuery, params);
-    const [paidRows] = await pool.execute(paidBillsQuery, params);
-    const [unpaidRows] = await pool.execute(unpaidBillsQuery, params);
-    const [collRows] = await pool.execute("SELECT count(*) as count FROM collectors");
+    const [custRows] = await db.execute(customerQuery, params);
+    const [pendingRows] = await db.execute(pendingQuery, params);
+    const [revRows] = await db.execute(revenueQuery, params);
+    const [paidRows] = await db.execute(paidBillsQuery, params);
+    const [unpaidRows] = await db.execute(unpaidBillsQuery, params);
+    const [collRows] = await db.execute("SELECT count(*) as count FROM collectors");
 
     res.json({
       customers: (custRows as any)[0]?.count || 0,
@@ -191,39 +344,39 @@ async function startServer() {
   });
 
   app.get("/api/routes", async (req, res) => {
-    const [rows] = await pool.execute("SELECT * FROM routes");
+    const [rows] = await db.execute("SELECT * FROM routes");
     res.json(rows);
   });
 
   app.post("/api/routes", async (req, res) => {
     const { id, name, address, collector_name } = req.body;
-    await pool.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", [id, name, address, collector_name]);
+    await db.execute("INSERT INTO routes (id, name, address, collector_name) VALUES (?, ?, ?, ?)", [id, name, address, collector_name]);
     res.json({ success: true });
   });
 
   app.delete("/api/routes/:id", async (req, res) => {
-    await pool.execute("DELETE FROM routes WHERE id = ?", [req.params.id]);
+    await db.execute("DELETE FROM routes WHERE id = ?", [req.params.id]);
     res.json({ success: true });
   });
 
   app.get("/api/tariffs", async (req, res) => {
-    const [rows] = await pool.execute("SELECT * FROM tariffs");
+    const [rows] = await db.execute("SELECT * FROM tariffs");
     res.json(rows);
   });
 
   app.post("/api/tariffs", async (req, res) => {
     const { id, name, price, usage, mcb } = req.body;
-    await pool.execute("INSERT INTO tariffs (id, name, price, `usage`, mcb) VALUES (?, ?, ?, ?, ?)", [id, name, price, usage, mcb]);
+    await db.execute("INSERT INTO tariffs (id, name, price, `usage`, mcb) VALUES (?, ?, ?, ?, ?)", [id, name, price, usage, mcb]);
     res.json({ success: true });
   });
 
   app.delete("/api/tariffs/:id", async (req, res) => {
-    await pool.execute("DELETE FROM tariffs WHERE id = ?", [req.params.id]);
+    await db.execute("DELETE FROM tariffs WHERE id = ?", [req.params.id]);
     res.json({ success: true });
   });
 
   app.get("/api/collectors", async (req, res) => {
-    const [rows] = await pool.execute(`
+    const [rows] = await db.execute(`
       SELECT c.*, u.username, u.name, u.avatar_url
       FROM collectors c 
       JOIN users u ON c.user_id = u.id
@@ -233,7 +386,7 @@ async function startServer() {
 
   app.post("/api/collectors", async (req, res) => {
     const { name, username, password, phone, avatar_url } = req.body;
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
       const [userResult] = await connection.execute("INSERT INTO users (username, password_hash, role, name, avatar_url) VALUES (?, ?, 'collector', ?, ?)", [username, password, name, avatar_url]);
@@ -250,10 +403,10 @@ async function startServer() {
   });
 
   app.delete("/api/collectors/:id", async (req, res) => {
-    const [rows] = await pool.execute("SELECT user_id FROM collectors WHERE id = ?", [req.params.id]);
+    const [rows] = await db.execute("SELECT user_id FROM collectors WHERE id = ?", [req.params.id]);
     const collector = (rows as any[])[0];
     if (collector) {
-      const connection = await pool.getConnection();
+      const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
         await connection.execute("DELETE FROM collectors WHERE id = ?", [req.params.id]);
@@ -269,7 +422,7 @@ async function startServer() {
   });
 
   app.get("/api/customers", async (req, res) => {
-    const [rows] = await pool.execute(`
+    const [rows] = await db.execute(`
       SELECT c.*, u.name, u.username, u.password_hash, r.name as route_name, t.name as tariff_name, t.price 
       FROM customers c 
       JOIN users u ON c.user_id = u.id 
@@ -281,7 +434,7 @@ async function startServer() {
 
   app.post("/api/customers", async (req, res) => {
     const { id, name, username, password, nik, address, route_id, tariff_id } = req.body;
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
       const [userResult] = await connection.execute("INSERT INTO users (username, password_hash, role, name) VALUES (?, ?, 'customer', ?)", [username, password, name]);
@@ -298,10 +451,10 @@ async function startServer() {
   });
 
   app.delete("/api/customers/:id", async (req, res) => {
-    const [rows] = await pool.execute("SELECT user_id FROM customers WHERE id = ?", [req.params.id]);
+    const [rows] = await db.execute("SELECT user_id FROM customers WHERE id = ?", [req.params.id]);
     const customer = (rows as any[])[0];
     if (customer) {
-      const connection = await pool.getConnection();
+      const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
         await connection.execute("DELETE FROM customers WHERE id = ?", [req.params.id]);
@@ -334,7 +487,7 @@ async function startServer() {
     if (collector_id) { query += " AND b.collector_id = ?"; params.push(collector_id); }
     if (status) { query += " AND b.status = ?"; params.push(status); }
 
-    const [rows] = await pool.execute(query, params);
+    const [rows] = await db.execute(query, params);
     const bills = rows as any[];
     
     const now = new Date();
@@ -344,7 +497,7 @@ async function startServer() {
     for (const bill of bills) {
       if (bill.status !== 'Lunas' && (bill.year < currentYear || (bill.year === currentYear && bill.month < currentMonth))) {
         if (bill.status !== 'Menunggak') {
-          await pool.execute("UPDATE bills SET status = 'Menunggak' WHERE id = ?", [bill.id]);
+          await db.execute("UPDATE bills SET status = 'Menunggak' WHERE id = ?", [bill.id]);
           bill.status = 'Menunggak';
         }
       }
@@ -362,13 +515,13 @@ async function startServer() {
       return res.status(400).json({ success: false, message: "Tagihan hanya bisa digenerate mulai tanggal 1 di bulan tersebut." });
     }
 
-    const [customers] = await pool.execute(`
+    const [customers] = await db.execute(`
       SELECT c.id, c.route_id, c.tariff_id, t.price 
       FROM customers c 
       JOIN tariffs t ON c.tariff_id = t.id
     `);
     
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
       
@@ -409,7 +562,7 @@ async function startServer() {
   app.post("/api/payments", async (req, res) => {
     const { bill_id, amount_paid, fine, notes, collector_id } = req.body;
     
-    const [rows] = await pool.execute("SELECT amount, amount_paid FROM bills WHERE id = ?", [bill_id]);
+    const [rows] = await db.execute("SELECT amount, amount_paid FROM bills WHERE id = ?", [bill_id]);
     const bill = (rows as any[])[0];
     if (!bill) return res.status(404).json({ success: false, message: "Bill not found" });
 
@@ -424,7 +577,7 @@ async function startServer() {
       newStatus = 'Belum Bayar';
     }
 
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
       await connection.execute(`
@@ -450,17 +603,17 @@ async function startServer() {
 
   app.get("/api/bills/check", async (req, res) => {
     const { month, year } = req.query;
-    const [rows] = await pool.execute("SELECT count(*) as count FROM bills WHERE month = ? AND year = ?", [month, year]);
+    const [rows] = await db.execute("SELECT count(*) as count FROM bills WHERE month = ? AND year = ?", [month, year]);
     res.json({ generated: (rows as any)[0].count > 0 });
   });
 
   app.get("/api/templates", async (req, res) => {
-    const [rows] = await pool.execute("SELECT * FROM templates");
+    const [rows] = await db.execute("SELECT * FROM templates");
     res.json(rows);
   });
 
   app.get("/api/templates/default/:type", async (req, res) => {
-    const [rows] = await pool.execute("SELECT * FROM templates WHERE type = ? AND is_default = 1", [req.params.type]);
+    const [rows] = await db.execute("SELECT * FROM templates WHERE type = ? AND is_default = 1", [req.params.type]);
     const template = (rows as any[])[0];
     if (template) {
       res.json({ ...template, config: JSON.parse(template.config) });
@@ -471,7 +624,7 @@ async function startServer() {
 
   app.post("/api/templates", async (req, res) => {
     const { id, name, type, config, is_default } = req.body;
-    const connection = await pool.getConnection();
+    const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
       if (is_default) {
@@ -496,18 +649,18 @@ async function startServer() {
   });
 
   app.delete("/api/templates/:id", async (req, res) => {
-    const [rows] = await pool.execute("SELECT is_default, type FROM templates WHERE id = ?", [req.params.id]);
+    const [rows] = await db.execute("SELECT is_default, type FROM templates WHERE id = ?", [req.params.id]);
     const template = (rows as any[])[0];
     if (template?.is_default) {
       return res.status(400).json({ success: false, message: "Cannot delete default template" });
     }
-    await pool.execute("DELETE FROM templates WHERE id = ?", [req.params.id]);
+    await db.execute("DELETE FROM templates WHERE id = ?", [req.params.id]);
     res.json({ success: true });
   });
 
   app.get("/api/reports/daily", async (req, res) => {
     const date = req.query.date || new Date().toISOString().split('T')[0];
-    const [rows] = await pool.execute(`
+    const [rows] = await db.execute(`
       SELECT b.*, u.name as customer_name, c.id as customer_code
       FROM bills b
       JOIN customers c ON b.customer_id = c.id
@@ -519,7 +672,7 @@ async function startServer() {
 
   app.get("/api/reports/route", async (req, res) => {
     const { month, year } = req.query;
-    const [rows] = await pool.execute(`
+    const [rows] = await db.execute(`
       SELECT r.name as route_name, 
              count(b.id) as total_bills,
              sum(CASE WHEN b.status = 'Lunas' THEN 1 ELSE 0 END) as paid_count,
@@ -534,7 +687,7 @@ async function startServer() {
   });
 
   app.get("/api/reports/arrears", async (req, res) => {
-    const [rows] = await pool.execute(`
+    const [rows] = await db.execute(`
       SELECT b.*, u.name as customer_name, c.id as customer_code, r.name as route_name
       FROM bills b
       JOIN customers c ON b.customer_id = c.id
